@@ -430,6 +430,52 @@ def _outgroup_excluding_split(leaf_subset: set[str], all_leaves: set[str], outgr
     return frozenset(leaf_subset)
 
 
+def _build_blfix_model_candidates(
+    iq_model: str, asr_iqtree_path: Path | None
+) -> list[str]:
+    """
+    Returns an ordered list of IQ-TREE -m model strings compatible with `-blfix`.
+    IQ-TREE rejects `-blfix` when a FreeRate (+R<k>) model has unfixed rate parameters
+    ("ERROR: Fixing branch lengths not supported under specified site rate model").
+    When +R<k> is present, we first fix the exact FreeRate (and +I) parameters already
+    estimated by IQ-TREE in `iqtree_asr.iqtree` (preserving exact site log-likelihoods),
+    with a fallback to discrete Gamma (+G4) on the same substitution matrix if needed.
+    """
+    if not re.search(r"\+R\d+", iq_model):
+        return [iq_model]
+
+    candidates: list[str] = []
+    if asr_iqtree_path is not None and asr_iqtree_path.exists():
+        txt = asr_iqtree_path.read_text(errors="ignore")
+        rates_m = re.search(r"Site proportion and rates:\s*([^\n]+)", txt)
+        pairs = (
+            re.findall(r"\(\s*([0-9.eE+-]+)\s*,\s*([0-9.eE+-]+)\s*\)", rates_m.group(1))
+            if rates_m
+            else []
+        )
+        if len(pairs) >= 2:
+            fixed_model = iq_model
+            if re.search(r"\+I(?=\+|$)", fixed_model):
+                pinv_m = re.search(r"Proportion of invariable sites:\s*([0-9.eE+-]+)", txt)
+                if pinv_m:
+                    fixed_model = re.sub(
+                        r"\+I(?=\+|$)", f"+I{{{pinv_m.group(1)}}}", fixed_model, count=1
+                    )
+            params_csv = ",".join(f"{p},{r}" for p, r in pairs)
+            fixed_model = re.sub(
+                r"\+R\d+(?:\{[^}]*\})?",
+                f"+R{len(pairs)}{{{params_csv}}}",
+                fixed_model,
+                count=1,
+            )
+            candidates.append(fixed_model)
+
+    gamma_fallback = re.sub(r"\+R\d+(?:\{[^}]*\})?", "+G4", iq_model)
+    if gamma_fallback not in candidates:
+        candidates.append(gamma_fallback)
+    return candidates
+
+
 def compute_branch_delta_sls_matrix(
     fasta_path: str,
     iqtree_bin: str,
@@ -488,26 +534,40 @@ def compute_branch_delta_sls_matrix(
     treels_path.write_text("\n".join(tree_lines) + "\n")
     sls_prefix = work_dir / "iqtree_branch_sls"
 
-    cmd_sls = [
-        iqtree_bin,
-        "-s",
-        str(fasta_path),
-        "-z",
-        str(treels_path),
-        "-m",
-        iq_model,
-        "-blfix",
-        "-n",
-        "0",
-        "-wsl",
-        "-nt",
-        "1",
-        "-pre",
-        str(sls_prefix),
-        "-redo",
-        "-quiet",
-    ]
-    subprocess.run(cmd_sls, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    asr_iqtree_path = asr_treefile_path.with_suffix(".iqtree")
+    model_candidates = _build_blfix_model_candidates(iq_model, asr_iqtree_path)
+
+    last_exc: subprocess.CalledProcessError | None = None
+    for cand_model in model_candidates:
+        cmd_sls = [
+            iqtree_bin,
+            "-s",
+            str(fasta_path),
+            "-z",
+            str(treels_path),
+            "-m",
+            cand_model,
+            "-blfix",
+            "-n",
+            "0",
+            "-wsl",
+            "-nt",
+            "1",
+            "-pre",
+            str(sls_prefix),
+            "-redo",
+            "-quiet",
+        ]
+        try:
+            subprocess.run(
+                cmd_sls, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            last_exc = None
+            break
+        except subprocess.CalledProcessError as exc:
+            last_exc = exc
+    if last_exc is not None:
+        raise last_exc
 
     sitelh_vecs = _parse_sitelh_file( Path(f"{sls_prefix}.sitelh") )
     if len(sitelh_vecs) != len(target_child_nodes) + 1:
